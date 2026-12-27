@@ -127,6 +127,14 @@ public class PackLib implements Closeable {
         if (s.length < 3) return new String[]{"other", file};
         String ns = s[1], rest = s[2], pre = ns.equals("minecraft") ? "" : ns + ":";
         if (ns.equals("fabricskyboxes") || rest.startsWith("optifine/sky/")) return new String[]{"sky", "небо"};
+        if (rest.matches("textures/gui/(sprites/)?container/(inventory|creative_inventory|slot).*")) return new String[]{"gui", " инвентарь"};
+        Matcher armor = Pattern.compile("textures/entity/equipment/humanoid(?:_leggings)?/(.+?)(?:_overlay)?\\.png(?:\\.mcmeta)?").matcher(rest);
+        if (!armor.matches())
+            armor = Pattern.compile("(?:textures/items?|models/item|items)/([a-z]+)_(?:helmet|chestplate|leggings|boots)(?:_overlay)?\\.(?:png|json)(?:\\.mcmeta)?").matcher(rest);
+        if (armor.matches()) {
+            String material = armor.group(1).equals("golden") ? "gold" : armor.group(1);
+            return new String[]{"entity", "equipment/броня " + pre + material};
+        }
         for (String[] r : RULES) {
             Matcher m = Pattern.compile(r[1]).matcher(rest);
             if (m.matches()) return new String[]{r[0], pre + m.group(1)};
