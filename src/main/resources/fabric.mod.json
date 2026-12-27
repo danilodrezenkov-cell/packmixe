@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "packmixer",
+  "version": "1.0.0",
+  "name": "Pack Mixer",
+  "description": "Соберите свой ресурс-пак из своих паков. Меню: правый Shift.",
+  "environment": "client",
+  "entrypoints": { "client": ["packmixer.PackMixerClient"] },
+  "depends": { "minecraft": "1.21.11", "fabricloader": ">=0.18.0", "fabric-api": "*" }
+}
