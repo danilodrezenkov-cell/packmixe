@@ -1,6 +1,9 @@
 package packmixer;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.io.*;
 import java.nio.file.*;
@@ -9,8 +12,9 @@ import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.network.chat.Component;
@@ -20,7 +24,10 @@ import net.minecraft.server.packs.repository.PackRepository;
 public class PackScreen extends Screen {
     private record Category(String title, Predicate<PackLib.Group> test) { }
     private record Thumb(Identifier id, int width, int frame, int height) { }
-    private record Card(int x, int y, String pack) { }
+    private record Hit(int x, int y, int w, int h, Runnable action) { }
+
+    private static final int PANEL = 0xE0393642, CARD = 0xFF4B4854, HOVER = 0xFF5D5A68,
+        GREEN = 0xFF3FA556, LIGHT = 0xFF7CE59A, WHITE = 0xFFFFFFFF, GRAY = 0xFFB4B1BE;
 
     private static Category item(String title, String regex) {
         Pattern p = Pattern.compile(regex);
@@ -32,14 +39,15 @@ public class PackScreen extends Screen {
     // the first matching category wins
     private static final List<Category> CATEGORIES = List.of(
         item("Талисманы", "totem"),
-        new Category("Броня", g -> (g.category.equals("item") && g.name.matches(".*(helmet|chestplate|leggings|boots|elytra).*"))
-            || (g.category.equals("entity") && g.name.contains("equipment"))),
+        new Category("Броня", g -> (g.category.equals("entity") && g.name.contains("equipment"))
+            || (g.category.equals("item") && g.name.contains("elytra"))),
         item("Мечи", "sword"),
         item("Булава", "mace"),
         item("Копья", "spear|trident"),
         item("Инструменты", "pickaxe|_axe|shovel|hoe"),
         kind("Предметы", "item"),
         new Category("Блеск чар", g -> g.name.contains("glint")),
+        new Category("Инвентарь", g -> g.name.equals(" инвентарь")),
         kind("Меню", "gui"),
         kind("Небо", "sky"),
         kind("Частицы", "particle"),
@@ -47,32 +55,100 @@ public class PackScreen extends Screen {
         kind("Мобы", "entity"),
         kind("Звуки", "sound"),
         kind("Прочее", "other"));
+    private static final int CONFIGS = CATEGORIES.size();
 
     private static final Path CONFIG = FabricLoader.getInstance().getConfigDir().resolve("packmixer.json");
+    private static int category, itemPage, scroll;
+    private static String current;
 
     private PackLib lib;
     private final Map<String, String> selection = new TreeMap<>();
+    private final Map<String, Map<String, String>> presets = new LinkedHashMap<>();
     private final Map<String, Thumb> thumbs = new HashMap<>();
-    private final List<Card> cards = new ArrayList<>();
-    private int category, listPage, gridPage, textures;
-    private String current;
+    private final List<Hit> hits = new ArrayList<>();
+    private int textures;
 
     public PackScreen() {
         super(Component.literal("Pack Mixer"));
+    }
+
+    // ---------------- config ----------------
+
+    private static void readMap(JsonObject from, Map<String, String> to) {
+        for (Map.Entry<String, JsonElement> e : from.entrySet()) to.put(e.getKey(), e.getValue().getAsString());
     }
 
     private void load() {
         lib = new PackLib();
         try {
             lib.scan(minecraft.getResourcePackDirectory());
-            if (Files.exists(CONFIG)) {
-                Map<?, ?> saved = new Gson().fromJson(Files.readString(CONFIG), Map.class);
-                if (saved != null) saved.forEach((k, v) -> selection.put((String) k, (String) v));
+            if (!Files.exists(CONFIG)) return;
+            JsonObject root = JsonParser.parseString(Files.readString(CONFIG)).getAsJsonObject();
+            if (!root.has("current")) { readMap(root, selection); return; } // old format
+            readMap(root.getAsJsonObject("current"), selection);
+            for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("presets").entrySet()) {
+                Map<String, String> m = new TreeMap<>();
+                readMap(e.getValue().getAsJsonObject(), m);
+                presets.put(e.getKey(), m);
             }
         } catch (Exception e) {
             e.printStackTrace();
         }
     }
+
+    private void save() {
+        try {
+            Map<String, Object> root = new LinkedHashMap<>();
+            root.put("current", selection);
+            root.put("presets", presets);
+            Files.writeString(CONFIG, new Gson().toJson(root));
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    private void newPreset() {
+        if (selection.isEmpty()) return;
+        int n = 1;
+        while (presets.containsKey("Конфиг " + n)) n++;
+        presets.put("Конфиг " + n, new TreeMap<>(selection));
+        save();
+    }
+
+    // ---------------- drawing helpers ----------------
+
+    private static void round(GuiGraphics g, int x, int y, int w, int h, int color) {
+        g.fill(x + 2, y, x + w - 2, y + 1, color);
+        g.fill(x + 1, y + 1, x + w - 1, y + 2, color);
+        g.fill(x, y + 2, x + w, y + h - 2, color);
+        g.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, color);
+        g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
+    }
+
+    private static String clean(String text) {
+        return text.replaceAll("§.", "").replace("!", "").replaceAll("^_+.?_", "").trim();
+    }
+
+    private static String shortName(String name) {
+        return name.substring(name.lastIndexOf('/') + 1).trim();
+    }
+
+    private void text(GuiGraphics g, String s, int x, int y, int w, int color) {
+        g.drawString(font, font.plainSubstrByWidth(s, w), x, y, color);
+    }
+
+    private boolean over(int mx, int my, int x, int y, int w, int h) {
+        return mx >= x && mx < x + w && my >= y && my < y + h;
+    }
+
+    private void button(GuiGraphics g, int mx, int my, String label, int x, int y, int w, int h, int color, Runnable action) {
+        round(g, x, y, w, h, over(mx, my, x, y, w, h) && color != GREEN ? HOVER : color);
+        String s = font.plainSubstrByWidth(label, w - 4);
+        g.drawString(font, s, x + (w - font.width(s)) / 2, y + (h - 8) / 2, WHITE);
+        hits.add(new Hit(x, y, w, h, action));
+    }
+
+    // ---------------- layout ----------------
 
     private List<String> keys() {
         List<String> out = new ArrayList<>();
@@ -87,83 +163,151 @@ public class PackScreen extends Screen {
         return out;
     }
 
-    private void button(String text, int x, int y, int w, int h, Runnable action) {
-        addRenderableWidget(Button.builder(Component.literal(text), b -> action.run()).bounds(x, y, w, h).build());
+    @Override
+    public void render(GuiGraphics g, int mx, int my, float delta) {
+        if (lib == null) load();
+        hits.clear();
+        g.fill(0, 0, width, height, 0x80100E16);
+
+        int w = Math.min(width - 8, 460), h = Math.min(height - 8, 270);
+        int left = (width - w) / 2, top = (height - h) / 2;
+        int side = 82, right = 92;
+        int midX = left + side + 4, midW = w - side - right - 8, rightX = left + w - right;
+
+        round(g, left, top, side, h, PANEL);
+        round(g, midX, top, midW, h, PANEL);
+        round(g, rightX, top, right, h, PANEL);
+
+        text(g, "✦ Pack Mixer", left + 7, top + 6, side - 8, LIGHT);
+        int step = Math.min(16, (h - 22) / (CONFIGS + 1));
+        for (int i = 0; i <= CONFIGS; i++) {
+            int n = i, y = top + 19 + i * step;
+            String title = i == CONFIGS ? "★ Конфиги" : CATEGORIES.get(i).title();
+            boolean active = i == category;
+            if (active || over(mx, my, left + 3, y, side - 6, step)) round(g, left + 3, y, side - 6, step, active ? GREEN : HOVER);
+            text(g, title, left + 8, y + (step - 8) / 2, side - 14, active ? WHITE : GRAY);
+            hits.add(new Hit(left + 3, y, side - 6, step, () -> { category = n; itemPage = 0; scroll = 0; current = null; }));
+        }
+
+        if (lib.packs.isEmpty()) text(g, "Положите паки в resourcepacks", midX + 8, top + 10, midW - 12, 0xFFFF8080);
+        else if (category == CONFIGS) drawConfigs(g, mx, my, midX, top, midW, h);
+        else drawItems(g, mx, my, midX, top, midW, h);
+
+        drawChosen(g, mx, my, rightX, top, right, h);
     }
 
-    private String cut(String text, int w) {
-        return font.plainSubstrByWidth(text, w);
+    private void drawConfigs(GuiGraphics g, int mx, int my, int x, int top, int w, int h) {
+        text(g, "Мои конфиги", x + 8, top + 7, w - 12, WHITE);
+        button(g, mx, my, "+ Строить конфиг", x + 8, top + 20, Math.min(130, w - 16), 18, GREEN, this::newPreset);
+        if (selection.isEmpty()) text(g, "Сначала выберите вещи", x + 8, top + 42, w - 12, GRAY);
+        int rows = Math.max(1, (h - 58) / 22);
+        List<String> names = new ArrayList<>(presets.keySet());
+        scroll = Math.max(0, Math.min(scroll, names.size() - rows));
+        for (int i = scroll; i < Math.min(names.size(), scroll + rows); i++) {
+            String name = names.get(i);
+            int y = top + 54 + (i - scroll) * 22;
+            button(g, mx, my, name + "  (" + presets.get(name).size() + ")", x + 8, y, w - 40, 19, CARD, () -> {
+                selection.clear();
+                selection.putAll(presets.get(name));
+                apply();
+            });
+            button(g, mx, my, "✖", x + w - 28, y, 20, 19, 0xFF7A3B45, () -> { presets.remove(name); save(); });
+        }
     }
 
-    private static String shortName(String name) {
-        return name.substring(name.lastIndexOf('/') + 1);
+    private void drawItems(GuiGraphics g, int mx, int my, int x, int top, int w, int h) {
+        List<String> keys = keys();
+        if (keys.isEmpty()) {
+            text(g, "В ваших паках этого нет", x + 8, top + 8, w - 12, GRAY);
+            current = null;
+            return;
+        }
+        if (!keys.contains(current)) current = keys.get(0);
+
+        // chips with the things of this category, three per row, two rows per page
+        int cols = Math.max(2, (w - 12) / 70), perPage = cols * 2;
+        int pages = (keys.size() + perPage - 1) / perPage;
+        itemPage = Math.floorMod(itemPage, pages);
+        int chipW = (w - 12) / cols;
+        for (int i = itemPage * perPage; i < Math.min(keys.size(), (itemPage + 1) * perPage); i++) {
+            String key = keys.get(i);
+            int n = i - itemPage * perPage;
+            int cx = x + 6 + n % cols * chipW, cy = top + 6 + n / cols * 16;
+            button(g, mx, my, shortName(lib.groups.get(key).name), cx, cy, chipW - 3, 14,
+                key.equals(current) ? GREEN : CARD, () -> { current = key; scroll = 0; });
+            if (selection.containsKey(key)) g.fill(cx + 2, cy + 2, cx + 5, cy + 5, LIGHT);
+        }
+        if (pages > 1) {
+            button(g, mx, my, "<", x + 6, top + 39, 18, 12, CARD, () -> itemPage--);
+            text(g, (itemPage + 1) + " / " + pages, x + 30, top + 41, 60, GRAY);
+            button(g, mx, my, ">", x + 80, top + 39, 18, 12, CARD, () -> itemPage++);
+        }
+
+        List<String> options = new ArrayList<>();
+        options.add(null); // vanilla
+        options.addAll(lib.groups.get(current).sources.keySet());
+        int gridY = top + 55, gCols = Math.max(1, (w - 10) / 50), gRows = Math.max(1, (h - 59) / 56);
+        int maxScroll = Math.max(0, (options.size() + gCols - 1) / gCols - gRows);
+        scroll = Math.max(0, Math.min(scroll, maxScroll));
+        for (int i = scroll * gCols; i < Math.min(options.size(), (scroll + gRows) * gCols); i++) {
+            String pack = options.get(i);
+            int n = i - scroll * gCols;
+            int cx = x + 6 + n % gCols * 50, cy = gridY + n / gCols * 56;
+            boolean selected = Objects.equals(selection.get(current), pack);
+            if (selected) round(g, cx - 1, cy - 1, 48, 55, LIGHT);
+            round(g, cx, cy, 46, 53, over(mx, my, cx, cy, 46, 53) ? HOVER : CARD);
+            Thumb t = pack == null ? null : thumb(pack);
+            if (t != null) draw(g, t, cx + 7, cy + 4, 32);
+            else text(g, "—", cx + 20, cy + 16, 10, GRAY);
+            text(g, pack == null ? "обычная" : clean(pack), cx + 3, cy + 41, 41, WHITE);
+            hits.add(new Hit(cx, cy, 46, 53, () -> {
+                if (pack == null) selection.remove(current); else selection.put(current, pack);
+                save();
+            }));
+        }
+        if (maxScroll > 0) text(g, "колесо мыши ↕", x + w - 80, top + 41, 76, GRAY);
+    }
+
+    private void drawChosen(GuiGraphics g, int mx, int my, int x, int top, int w, int h) {
+        text(g, "Выбрано", x + 7, top + 6, w - 10, GRAY);
+        if (minecraft.player != null) {
+            InventoryScreen.renderEntityInInventoryFollowsMouse(g, x + 6, top + 18, x + w - 6, top + h - 106,
+                Math.max(20, (h - 130) / 3), 0.0625F, mx, my, minecraft.player);
+        }
+        if (current != null && lib.groups.containsKey(current) && category != CONFIGS) {
+            String chosen = selection.get(current);
+            Thumb t = chosen == null || !lib.groups.get(current).sources.containsKey(chosen) ? null : thumb(chosen);
+            if (t != null) draw(g, t, x + w / 2 - 12, top + h - 102, 24);
+            text(g, shortName(lib.groups.get(current).name), x + 7, top + h - 74, w - 10, WHITE);
+            text(g, chosen == null ? "обычная" : clean(chosen), x + 7, top + h - 63, w - 10, LIGHT);
+            button(g, mx, my, "Всю категорию", x + 5, top + h - 50, w - 10, 14, CARD, () -> {
+                if (chosen == null) return;
+                for (String key : keys()) if (lib.groups.get(key).sources.containsKey(chosen)) selection.put(key, chosen);
+                save();
+            });
+        }
+        button(g, mx, my, "Сбросить всё", x + 5, top + h - 34, w - 10, 13, CARD, () -> { selection.clear(); save(); });
+        button(g, mx, my, "Готово ✚", x + 5, top + h - 19, w - 10, 15, GREEN, this::apply);
     }
 
     @Override
-    protected void init() {
-        if (lib == null) load();
-        cards.clear();
-
-        int step = Math.max(11, Math.min(18, (height - 30) / CATEGORIES.size()));
-        for (int i = 0; i < CATEGORIES.size(); i++) {
-            int n = i;
-            button((i == category ? "§a" : "") + CATEGORIES.get(i).title(), 6, 22 + i * step, 72, step - 1, () -> {
-                category = n; listPage = 0; gridPage = 0; current = null; rebuildWidgets();
-            });
-        }
-
-        List<String> keys = keys();
-        int rows = Math.max(1, (height - 52) / 16);
-        int listPages = Math.max(1, (keys.size() + rows - 1) / rows);
-        listPage = Math.floorMod(listPage, listPages);
-        List<String> shown = keys.subList(Math.min(keys.size(), listPage * rows), Math.min(keys.size(), (listPage + 1) * rows));
-        if (!shown.contains(current)) current = shown.isEmpty() ? null : shown.get(0);
-        for (int i = 0; i < shown.size(); i++) {
-            String key = shown.get(i);
-            String color = key.equals(current) ? "§a" : selection.containsKey(key) ? "§e" : "";
-            button(color + cut(shortName(lib.groups.get(key).name), 98), 82, 22 + i * 16, 108, 15, () -> {
-                current = key; gridPage = 0; rebuildWidgets();
-            });
-        }
-        button("<", 82, height - 24, 30, 18, () -> { listPage--; current = null; rebuildWidgets(); });
-        button(">", 160, height - 24, 30, 18, () -> { listPage++; current = null; rebuildWidgets(); });
-
-        int right = width - 92;
-        if (current != null) {
-            PackLib.Group g = lib.groups.get(current);
-            List<String> options = new ArrayList<>();
-            options.add(null); // vanilla
-            options.addAll(g.sources.keySet());
-            int columns = Math.max(1, (right - 196) / 58);
-            int perPage = columns * Math.max(1, (height - 52) / 62);
-            int pages = Math.max(1, (options.size() + perPage - 1) / perPage);
-            gridPage = Math.floorMod(gridPage, pages);
-            for (int i = gridPage * perPage; i < Math.min(options.size(), (gridPage + 1) * perPage); i++) {
-                String pack = options.get(i);
-                int n = i - gridPage * perPage;
-                int x = 196 + n % columns * 58, y = 22 + n / columns * 62;
-                cards.add(new Card(x, y, pack));
-                button("", x, y, 56, 60, () -> {
-                    if (pack == null) selection.remove(current); else selection.put(current, pack);
-                    rebuildWidgets();
-                });
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        for (Hit hit : new ArrayList<>(hits)) {
+            if (over((int) event.x(), (int) event.y(), hit.x(), hit.y(), hit.w(), hit.h())) {
+                hit.action().run();
+                return true;
             }
-            if (pages > 1) button("Ещё варианты", 196, height - 24, 90, 18, () -> { gridPage++; rebuildWidgets(); });
         }
-
-        String chosen = current == null ? null : selection.get(current);
-        if (current != null && lib.groups.get(current).sources.size() > 0) {
-            // take everything in this category from the chosen pack
-            button("Всю категорию", right, height - 92, 86, 20, () -> {
-                if (chosen == null) return;
-                for (String key : keys()) if (lib.groups.get(key).sources.containsKey(chosen)) selection.put(key, chosen);
-                rebuildWidgets();
-            });
-        }
-        button("Сбросить", right, height - 68, 86, 20, () -> { selection.remove(current); rebuildWidgets(); });
-        button("Сбросить всё", right, height - 46, 86, 20, () -> { selection.clear(); rebuildWidgets(); });
-        button("§aГотово", right, height - 24, 86, 20, this::apply);
+        return super.mouseClicked(event, doubleClick);
     }
+
+    @Override
+    public boolean mouseScrolled(double x, double y, double sx, double sy) {
+        scroll -= (int) Math.signum(sy);
+        return true;
+    }
+
+    // ---------------- pictures ----------------
 
     private Thumb thumb(String pack) {
         PackLib.Group g = lib.groups.get(current);
@@ -171,8 +315,10 @@ public class PackScreen extends Screen {
         if (thumbs.containsKey(key)) return thumbs.get(key);
         Thumb result = null;
         Set<String> files = g.sources.get(pack);
-        String file = files.stream().filter(f -> f.endsWith("/" + shortName(g.name) + ".png")).findFirst()
-            .orElse(files.stream().filter(f -> f.endsWith(".png")).findFirst().orElse(null));
+        String last = shortName(g.name);
+        String file = files.stream().filter(f -> f.endsWith("/" + last + ".png")).findFirst()
+            .orElse(files.stream().filter(f -> f.contains("/item/") && f.endsWith("chestplate.png")).findFirst()
+            .orElse(files.stream().filter(f -> f.endsWith(".png")).findFirst().orElse(null)));
         if (file != null) {
             try {
                 NativeImage image = NativeImage.read(new ByteArrayInputStream(lib.packs.get(pack).read(file)));
@@ -196,40 +342,11 @@ public class PackScreen extends Screen {
             0, 0, w, h, t.width(), t.frame(), t.width(), t.height());
     }
 
-    @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
-        graphics.fill(0, 0, width, height, 0xD0202028);
-        super.render(graphics, mouseX, mouseY, delta);
-        graphics.drawString(font, "Pack Mixer  |  паков: " + lib.packs.size(), 6, 8, 0xFFFFFFFF);
-        if (lib.packs.isEmpty()) {
-            graphics.drawString(font, "Положите паки (.zip) в папку resourcepacks", 196, 30, 0xFFFF8080);
-            return;
-        }
-        for (Card card : cards) {
-            boolean selected = Objects.equals(selection.get(current), card.pack());
-            if (selected) {
-                graphics.fill(card.x(), card.y(), card.x() + 56, card.y() + 2, 0xFF40FF70);
-                graphics.fill(card.x(), card.y() + 58, card.x() + 56, card.y() + 60, 0xFF40FF70);
-            }
-            Thumb t = card.pack() == null ? null : thumb(card.pack());
-            if (t != null) draw(graphics, t, card.x() + 8, card.y() + 5, 40);
-            String label = card.pack() == null ? "обычная" : card.pack();
-            graphics.drawString(font, cut(label, 52), card.x() + 3, card.y() + 48, 0xFFFFFFFF);
-        }
-        int right = width - 92;
-        graphics.drawString(font, "Выбрано", right, 22, 0xFFFFFFFF);
-        if (current != null) {
-            String chosen = selection.get(current);
-            Thumb t = chosen == null || !lib.groups.get(current).sources.containsKey(chosen) ? null : thumb(chosen);
-            if (t != null) draw(graphics, t, right + 11, 36, 64);
-            graphics.drawString(font, cut(shortName(lib.groups.get(current).name), 88), right, 104, 0xFFFFFFFF);
-            graphics.drawString(font, cut(chosen == null ? "обычная" : chosen, 88), right, 116, 0xFFA0FFA0);
-        }
-    }
+    // ---------------- applying ----------------
 
     private void apply() {
         try {
-            Files.writeString(CONFIG, new Gson().toJson(selection));
+            save();
             Path dir = minecraft.getResourcePackDirectory();
             PackRepository repo = minecraft.getResourcePackRepository();
             // alternate between two names: the loaded zip is locked on Windows
@@ -251,11 +368,13 @@ public class PackScreen extends Screen {
 
     @Override
     public void removed() {
-        lib.close();
+        if (lib != null) lib.close();
         lib = null;
         thumbs.values().forEach(t -> { if (t != null) minecraft.getTextureManager().release(t.id()); });
         thumbs.clear();
+        hits.clear();
         selection.clear();
+        presets.clear();
     }
 
     @Override
